@@ -1,0 +1,11 @@
+# Trivy allowlist for CI image scans (used by .github/workflows/reusable/build-image.yml).
+#
+# Add one CVE ID per line to accept a known vulnerability that cannot be fixed yet.
+# Every entry needs a reason and an expiry date on the line above it, for example:
+#
+#   # Accepted until 2027-03-31: no fixed version in the base image; tracked in <ticket>.
+#   CVE-2099-00001
+#
+# Review: the scan report for each image is saved as the "trivy-report-<service>" workflow artifact
+# (JSON, HIGH and CRITICAL). Open the run in GitHub Actions, download the artifact, and check the
+# "Vulnerabilities" array for each target.

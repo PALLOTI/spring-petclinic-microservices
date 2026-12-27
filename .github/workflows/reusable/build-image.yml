@@ -1,0 +1,169 @@
+# Reusable: build one petclinic service image (ARM64), scan it with Trivy, and push it to ECR (PETPLAT-49, PETPLAT-105, PETPLAT-53).
+# Called once per changed service from .github/workflows/build-push.yml.
+# Spec: docs/technical-spec.md#build-steps-build-pushyml (platform repo)
+
+name: Build image (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "Short service name, e.g. customers-service. Folder is spring-petclinic-<service>."
+        type: string
+        required: true
+      environment:
+        description: "Target environment; selects the ECR namespace petclinic-<environment>."
+        type: string
+        required: false
+        default: dev
+    secrets:
+      AWS_ROLE_ARN:
+        description: "OIDC role ARN assumed via sts:AssumeRoleWithWebIdentity."
+        required: true
+      AWS_REGION:
+        description: "AWS region of the ECR registry (eu-central-1)."
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-scan-push:
+    name: ${{ inputs.service }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      SERVICE: ${{ inputs.service }}
+      ENVIRONMENT: ${{ inputs.environment }}
+      IMAGE_TAG_SHA: ${{ github.sha }}
+
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${SERVICE}" in
+            config-server|discovery-server|api-gateway|customers-service|visits-service|vets-service|genai-service|admin-server) ;;
+            *) echo "::error::unknown service '${SERVICE}'"; exit 1 ;;
+          esac
+          case "${ENVIRONMENT}" in
+            dev|prod) ;;
+            *) echo "::error::environment must be dev or prod"; exit 1 ;;
+          esac
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: "17"
+          distribution: temurin
+          cache: maven
+
+      - name: Set up QEMU (ARM64 emulation on x86 runner)
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: linux/arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build ARM64 image via Maven buildDocker profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The buildDocker profile runs `docker build --platform ${container.platform} --load`
+          # and tags the image springcommunity/spring-petclinic-<service>:latest.
+          ./mvnw -B -ntp -pl "spring-petclinic-${SERVICE}" clean install \
+            -P buildDocker \
+            -Dcontainer.platform=linux/arm64
+
+      - name: Verify image architecture is arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCAL_IMAGE="springcommunity/spring-petclinic-${SERVICE}:latest"
+          arch="$(docker image inspect "${LOCAL_IMAGE}" --format '{{.Architecture}}')"
+          echo "Built ${LOCAL_IMAGE} architecture: ${arch}"
+          if [[ "${arch}" != "arm64" ]]; then
+            echo "::error::expected arm64 image, got '${arch}'"
+            exit 1
+          fi
+
+      # Trivy runs BEFORE the ECR push. Each step is explicit so the report is saved even when the gate fails.
+      # ignore-unfixed: true is deliberate (PETPLAT-105 decision). A CRITICAL CVE with no upstream fix cannot be
+      # remediated by this repo, so failing on it would block every build until the base image changes. Fixable
+      # CRITICAL CVEs still fail the gate. Accepted unfixed CVEs that must still be tracked go in .trivyignore
+      # with a reason and expiry date. Revisit this if the team wants a strict gate.
+
+      - name: Trivy report (HIGH and CRITICAL, JSON, never fails)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: springcommunity/spring-petclinic-${{ inputs.service }}:latest
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          format: json
+          output: trivy-report-${{ inputs.service }}.json
+          exit-code: "0"
+
+      - name: Trivy warnings (HIGH, table, never fails)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: springcommunity/spring-petclinic-${{ inputs.service }}:latest
+          vuln-type: os,library
+          severity: HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          format: table
+          exit-code: "0"
+
+      - name: Trivy gate (CRITICAL fails the build)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: springcommunity/spring-petclinic-${{ inputs.service }}:latest
+          vuln-type: os,library
+          severity: CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          format: table
+          exit-code: "1"
+
+      - name: Upload Trivy report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report-${{ inputs.service }}
+          path: trivy-report-${{ inputs.service }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Tag and push to ECR (7-character commit SHA)
+        shell: bash
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          SHA7="${IMAGE_TAG_SHA:0:7}"
+          LOCAL_IMAGE="springcommunity/spring-petclinic-${SERVICE}:latest"
+          TARGET="${ECR_REGISTRY}/petclinic-${ENVIRONMENT}/${SERVICE}:${SHA7}"
+          docker tag "${LOCAL_IMAGE}" "${TARGET}"
+          docker push "${TARGET}"
+          echo "Pushed ${TARGET}"
